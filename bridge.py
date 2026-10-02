@@ -856,7 +856,8 @@ class Account:
                 self._diag_empty.add(message.chat_id)
                 try:
                     extra = getattr(message, "model_extra", None) or {}
-                    logger.debug(
+                    # Раз на чат: редкое событие, а разбираться без него нечем.
+                    logger.info(
                         "[%s] DIAG пустое сообщение chat=%s type=%s "
                         "extra_keys=%s reaction_info=%r link=%r",
                         self.name, message.chat_id, message.type,
@@ -913,17 +914,21 @@ class Account:
         for attach in message.attaches:
             try:
                 if isinstance(attach, PhotoAttachment):
-                    data = await self._download(attach.base_url)
+                    data, why = await self._fetch(attach.base_url)
                     if data:
                         result.append(("photo", "photo.jpg", data))
+                    else:
+                        notes.append(f"🖼 фото — {why}")
                 elif isinstance(attach, VideoAttachment):
                     info = await self.client.get_video_by_id(
                         message.chat_id, message.id, attach.video_id
                     )
                     if info and info.url:
-                        data = await self._download(info.url)
+                        data, why = await self._fetch(info.url)
                         if data:
                             result.append(("video", "video.mp4", data))
+                        else:
+                            notes.append(f"🎬 видео — {why}")
                     else:
                         notes.append("🎬 видео")
                 elif isinstance(attach, FileAttachment):
@@ -931,9 +936,13 @@ class Account:
                         message.chat_id, message.id, attach.file_id
                     )
                     if info and info.url:
-                        data = await self._download(info.url)
+                        data, why = await self._fetch(info.url)
                         if data:
                             result.append(("document", attach.name or "file", data))
+                        else:
+                            notes.append(
+                                f"📎 файл «{attach.name or 'без имени'}» — {why}"
+                            )
                     else:
                         notes.append(f"📎 файл: {attach.name or 'без имени'}")
                 elif isinstance(attach, StickerAttachment):
@@ -1283,16 +1292,19 @@ class Account:
             logger.debug("forward %s fetch failed", kind, exc_info=True)
         return None
 
-    async def _download(self, url: str) -> bytes | None:
-        """Качает вложение в память, отсекая файлы больше лимита Telegram.
+    async def _fetch(self, url: str) -> tuple[bytes | None, str | None]:
+        """Качает вложение в память. Возвращает (данные, причина отказа).
 
-        Без лимита одно большое видео выедает память процесса, а вместе с ним
+        Причина нужна, чтобы вместо «пустого сообщения» показать пометку:
+        иначе непонятно, почему вложение не доехало. Размер ограничиваем —
+        без лимита одно большое видео выедает память процесса, а вместе с ним
         падают все аккаунты на сервере.
         """
+        too_big = f"больше {TG_UPLOAD_LIMIT // 1024 // 1024} МБ, Telegram не примет"
         async with self.http.get(url) as resp:
             if resp.status != 200:
                 logger.warning("Скачивание %s -> HTTP %s", url, resp.status)
-                return None
+                return None, "не удалось скачать"
 
             declared = resp.content_length
             if declared and declared > TG_UPLOAD_LIMIT:
@@ -1300,7 +1312,7 @@ class Account:
                     "[%s] вложение %s МБ больше лимита — пропускаем",
                     self.name, declared // 1024 // 1024,
                 )
-                return None
+                return None, f"{declared // 1024 // 1024} МБ — {too_big}"
 
             chunks: list[bytes] = []
             size = 0
@@ -1311,9 +1323,13 @@ class Account:
                         "[%s] вложение превысило лимит на загрузке — пропускаем",
                         self.name,
                     )
-                    return None
+                    return None, too_big
                 chunks.append(chunk)
-            return b"".join(chunks)
+            return b"".join(chunks), None
+
+    async def _download(self, url: str) -> bytes | None:
+        data, _ = await self._fetch(url)
+        return data
 
     async def _max_invoke(self, opcode: int, payload: dict) -> dict | None:
         """Низкоуровневый вызов опкода MAX. Возвращает payload ответа."""
