@@ -2640,8 +2640,13 @@ class Manager:
                     f" — переподключений: {worker.reconnects}"
                     if worker.reconnects else ""
                 )
+            # MAX ID пригождается для отладки и сторонних инструментов,
+            # иначе его приходится выуживать из debug-логов при входе.
+            max_id = worker._my_id() if worker else None
+            id_note = f"\n   🆔 MAX ID: <code>{max_id}</code>" if max_id else ""
             lines.append(
-                f"{online} #{a['id']} «{a['name']}» {a['phone']} — {grp}{link_note}"
+                f"{online} #{a['id']} «{a['name']}» {a['phone']} — "
+                f"{grp}{link_note}{id_note}"
             )
             rows.append([
                 InlineKeyboardButton(
@@ -2657,9 +2662,9 @@ class Manager:
         text = "Твои аккаунты:\n" + "\n".join(lines)
         kb = InlineKeyboardMarkup(inline_keyboard=rows)
         if cb:
-            await cb.message.edit_text(text, reply_markup=kb)
+            await cb.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         else:
-            await dest.answer(text, reply_markup=kb)
+            await dest.answer(text, reply_markup=kb, parse_mode="HTML")
 
     # ── Telegram-хендлеры ─────────────────────────────────────────────────
 
