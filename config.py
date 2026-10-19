@@ -14,6 +14,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from utils import file_limits
+
 load_dotenv()
 
 
@@ -30,6 +32,10 @@ class Config:
     backup_interval: int       # часы между авто-бэкапами (0 — выкл)
     backup_keep: int           # сколько последних бэкапов хранить
     backup_passphrase: str | None  # если задан — бэкапы шифруются
+    # Свой Bot API server (telegram-bot-api --local): снимает лимит в 50 МБ.
+    telegram_api_url: str | None
+    upload_limit: int          # байт: максимум для отправки в Telegram
+    download_limit: int        # байт: максимум для скачивания из Telegram
 
     # Для одноразовой миграции старого single-аккаунта (если реестр пуст).
     legacy_owner_id: int | None
@@ -73,6 +79,12 @@ class Config:
             raw = os.getenv(name, "").strip()
             return int(raw) if raw.lstrip("-").isdigit() else default
 
+        api_url = os.getenv("TELEGRAM_API_URL", "").strip().rstrip("/") or None
+        upload_limit, download_limit = file_limits(
+            local_api=api_url is not None,
+            override_mb=_int("MAX_FILE_MB", 0),
+        )
+
         return cls(
             telegram_token=token,
             work_dir=work_dir,
@@ -87,6 +99,9 @@ class Config:
             backup_interval=_int("BACKUP_INTERVAL_HOURS", 24),
             backup_keep=_int("BACKUP_KEEP", 7),
             backup_passphrase=(os.getenv("BACKUP_PASSPHRASE", "").strip() or None),
+            telegram_api_url=api_url,
+            upload_limit=upload_limit,
+            download_limit=download_limit,
             legacy_owner_id=int(owner_raw) if owner_raw else None,
             legacy_phone=(os.getenv("MAX_PHONE", "").strip() or None),
             legacy_group_id=int(group_raw) if group_raw else None,

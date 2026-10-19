@@ -26,6 +26,8 @@ from dataclasses import dataclass
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
@@ -76,10 +78,11 @@ from storage import Storage
 from utils import (
     CONTROL_EVENT_TEXTS,
     MAX_LINK_RE,
+    MEMORY_FILE_LIMIT,
     PHONE_RE,
     TG_CAPTION_LIMIT,
-    TG_UPLOAD_LIMIT,
     describe_control_event,
+    human_size,
     is_bot_contact,
     login_failure_reason,
     looks_like_phone,
@@ -175,9 +178,27 @@ WATCHDOG_INTERVAL = 30  # как часто проверяем связь акк
 OFFLINE_ALERT_SEC = 300  # через сколько молчания предупредить владельца
 OFFLINE_RESTART_SEC = 180  # через сколько молчания перезапускать аккаунт
 CLIENT_STOP_TIMEOUT = 10  # сколько ждём закрытия сессии MAX при остановке
+LOCAL_API_TIMEOUT = 600  # сек на запрос к своему Bot API: большие файлы идут долго
 # Паузы между попытками поднять упавший аккаунт (последняя повторяется).
 REVIVE_DELAYS = (15, 30, 60, 300, 900)
 REVIVE_ATTEMPTS = 6  # после стольких неудач зовём владельца на /relogin
+
+
+def _input_file(data: bytes | str, filename: str):
+    """Вложение для Telegram: путь к временному файлу или байты в памяти."""
+    if isinstance(data, str):
+        return FSInputFile(data, filename=filename)
+    return BufferedInputFile(data, filename=filename)
+
+
+def _remove_quietly(path: str) -> None:
+    """Удаляет временный файл; отсутствие файла — не ошибка."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.debug("Не удалить временный файл %s", path, exc_info=True)
 
 
 async def _retry_after_middleware(make_request, bot, method):
@@ -718,192 +739,200 @@ class Account:
 
         await self.bot.send_chat_action(dest, "typing", message_thread_id=thread)
 
-        media, notes, specials = await self._collect_incoming_media(message)
-        if not message.text and notes:
-            parts.extend(notes)
+        # Крупные вложения лежат во временных файлах — удаляем их, что бы
+        # ни случилось с отправкой.
+        media: list[tuple[str, str, bytes | str]] = []
+        try:
+            media, notes, specials = await self._collect_incoming_media(message)
+            if not message.text and notes:
+                parts.extend(notes)
 
-        # Пересланное / ответ: контент лежит во вложенном message (extra "link").
-        fwd_media, fwd_parts = await self._collect_forward(message)
-        if fwd_media or fwd_parts:
-            parts.extend(fwd_parts)
-            media = fwd_media + media
+            # Пересланное / ответ: контент лежит во вложенном message (extra "link").
+            fwd_media, fwd_parts = await self._collect_forward(message)
+            if fwd_media or fwd_parts:
+                parts.extend(fwd_parts)
+                media = fwd_media + media
 
-        body = "\n".join(parts)
-        # records: (tg_message_id, role) — role ∈ {text, caption, media}.
-        # Для правок редактируем носитель текста (text/caption), для удалений —
-        # удаляем все.
-        records: list[tuple[int, str]] = []
+            body = "\n".join(parts)
+            # records: (tg_message_id, role) — role ∈ {text, caption, media}.
+            # Для правок редактируем носитель текста (text/caption), для удалений —
+            # удаляем все.
+            records: list[tuple[int, str]] = []
 
-        caption: str | None = body or None
-        caption_used = False
-        if body and len(body) > TG_CAPTION_LIMIT:
-            sent = await self.bot.send_message(
-                dest, body, message_thread_id=thread,
-                disable_notification=silent,
-            )
-            records.append((sent.message_id, "text"))
-            caption = None
-            caption_used = True
+            caption: str | None = body or None
+            caption_used = False
+            if body and len(body) > TG_CAPTION_LIMIT:
+                sent = await self.bot.send_message(
+                    dest, body, message_thread_id=thread,
+                    disable_notification=silent,
+                )
+                records.append((sent.message_id, "text"))
+                caption = None
+                caption_used = True
 
-        album = [m for m in media if m[0] in ("photo", "video")]
-        others = [m for m in media if m[0] not in ("photo", "video")]
+            album = [m for m in media if m[0] in ("photo", "video")]
+            others = [m for m in media if m[0] not in ("photo", "video")]
 
-        if album:
-            cap = None if caption_used else caption
-            role = "caption" if cap else "media"
-            if len(album) == 1:
-                kind, filename, data = album[0]
-                file = BufferedInputFile(data, filename=filename)
-                if kind == "photo":
-                    sent = await self.bot.send_photo(
-                        dest, file, caption=cap, message_thread_id=thread,
-                        disable_notification=silent,
-                    )
-                else:
-                    sent = await self.bot.send_video(
-                        dest, file, caption=cap, message_thread_id=thread,
-                        disable_notification=silent,
-                    )
-                records.append((sent.message_id, role))
-            else:
-                group: list[InputMediaPhoto | InputMediaVideo] = []
-                for index, (kind, filename, data) in enumerate(album):
-                    file = BufferedInputFile(data, filename=filename)
-                    item_cap = cap if index == 0 else None
+            if album:
+                cap = None if caption_used else caption
+                role = "caption" if cap else "media"
+                if len(album) == 1:
+                    kind, filename, data = album[0]
+                    file = _input_file(data, filename)
                     if kind == "photo":
-                        group.append(InputMediaPhoto(media=file, caption=item_cap))
+                        sent = await self.bot.send_photo(
+                            dest, file, caption=cap, message_thread_id=thread,
+                            disable_notification=silent,
+                        )
                     else:
-                        group.append(InputMediaVideo(media=file, caption=item_cap))
-                msgs = await self.bot.send_media_group(
-                    dest, group, message_thread_id=thread,
-                    disable_notification=silent,
-                )
-                for i, m in enumerate(msgs):
-                    records.append((m.message_id, role if i == 0 else "media"))
-            caption_used = True
-
-        for kind, filename, data in others:
-            file = BufferedInputFile(data, filename=filename)
-            cap = None if caption_used else caption
-            if kind == "sticker":
-                if cap:
-                    pre = await self.bot.send_message(
-                        dest, cap, message_thread_id=thread,
-                        disable_notification=silent,
-                    )
-                    records.append((pre.message_id, "text"))
-                try:
-                    sent = await self.bot.send_sticker(
-                        dest, file, message_thread_id=thread,
-                        disable_notification=silent,
-                    )
-                except Exception:
-                    sent = await self.bot.send_document(
-                        dest, file, message_thread_id=thread,
-                        disable_notification=silent,
-                    )
-                records.append((sent.message_id, "media"))
-            elif kind == "audio":
-                sent = await self.bot.send_audio(
-                    dest, file, caption=cap, message_thread_id=thread,
-                    disable_notification=silent,
-                )
-                records.append((sent.message_id, "caption" if cap else "media"))
-            else:
-                sent = await self.bot.send_document(
-                    dest, file, caption=cap, message_thread_id=thread,
-                    disable_notification=silent,
-                )
-                records.append((sent.message_id, "caption" if cap else "media"))
-            caption_used = True
-
-        # Спец-вложения (контакт/гео/опрос) — отдельными методами Telegram.
-        for kind, data in specials:
-            try:
-                if kind == "contact":
-                    sent = await self.bot.send_contact(
-                        dest, phone_number=data["phone"],
-                        first_name=data["first"],
-                        last_name=data.get("last") or None,
-                        message_thread_id=thread, disable_notification=silent,
-                    )
-                elif kind == "location":
-                    sent = await self.bot.send_location(
-                        dest, latitude=data["lat"], longitude=data["lon"],
-                        message_thread_id=thread, disable_notification=silent,
-                    )
-                elif kind == "poll":
-                    opts = data["options"]
-                    try:
-                        from aiogram.types import InputPollOption
-                        opts = [InputPollOption(text=o) for o in opts]
-                    except Exception:
-                        pass
-                    sent = await self.bot.send_poll(
-                        dest, question=data["question"],
-                        options=opts, is_anonymous=True,
-                        message_thread_id=thread, disable_notification=silent,
-                    )
+                        sent = await self.bot.send_video(
+                            dest, file, caption=cap, message_thread_id=thread,
+                            disable_notification=silent,
+                        )
+                    records.append((sent.message_id, role))
                 else:
-                    continue
-                records.append((sent.message_id, "media"))
-            except Exception:
-                logger.info("[%s] спец-вложение %s не отправить",
-                            self.name, kind, exc_info=True)
-
-        if not records:
-            if message.chat_id not in self._diag_empty:
-                self._diag_empty.add(message.chat_id)
-                try:
-                    extra = getattr(message, "model_extra", None) or {}
-                    # Раз на чат: редкое событие, а разбираться без него нечем.
-                    logger.info(
-                        "[%s] DIAG пустое сообщение chat=%s type=%s "
-                        "extra_keys=%s reaction_info=%r link=%r",
-                        self.name, message.chat_id, message.type,
-                        list(extra.keys()),
-                        getattr(message, "reaction_info", None),
-                        str(extra.get("link"))[:800],
+                    group: list[InputMediaPhoto | InputMediaVideo] = []
+                    for index, (kind, filename, data) in enumerate(album):
+                        file = _input_file(data, filename)
+                        item_cap = cap if index == 0 else None
+                        if kind == "photo":
+                            group.append(InputMediaPhoto(media=file, caption=item_cap))
+                        else:
+                            group.append(InputMediaVideo(media=file, caption=item_cap))
+                    msgs = await self.bot.send_media_group(
+                        dest, group, message_thread_id=thread,
+                        disable_notification=silent,
                     )
+                    for i, m in enumerate(msgs):
+                        records.append((m.message_id, role if i == 0 else "media"))
+                caption_used = True
+
+            for kind, filename, data in others:
+                file = _input_file(data, filename)
+                cap = None if caption_used else caption
+                if kind == "sticker":
+                    if cap:
+                        pre = await self.bot.send_message(
+                            dest, cap, message_thread_id=thread,
+                            disable_notification=silent,
+                        )
+                        records.append((pre.message_id, "text"))
+                    try:
+                        sent = await self.bot.send_sticker(
+                            dest, file, message_thread_id=thread,
+                            disable_notification=silent,
+                        )
+                    except Exception:
+                        sent = await self.bot.send_document(
+                            dest, file, message_thread_id=thread,
+                            disable_notification=silent,
+                        )
+                    records.append((sent.message_id, "media"))
+                elif kind == "audio":
+                    sent = await self.bot.send_audio(
+                        dest, file, caption=cap, message_thread_id=thread,
+                        disable_notification=silent,
+                    )
+                    records.append((sent.message_id, "caption" if cap else "media"))
+                else:
+                    sent = await self.bot.send_document(
+                        dest, file, caption=cap, message_thread_id=thread,
+                        disable_notification=silent,
+                    )
+                    records.append((sent.message_id, "caption" if cap else "media"))
+                caption_used = True
+
+            # Спец-вложения (контакт/гео/опрос) — отдельными методами Telegram.
+            for kind, data in specials:
+                try:
+                    if kind == "contact":
+                        sent = await self.bot.send_contact(
+                            dest, phone_number=data["phone"],
+                            first_name=data["first"],
+                            last_name=data.get("last") or None,
+                            message_thread_id=thread, disable_notification=silent,
+                        )
+                    elif kind == "location":
+                        sent = await self.bot.send_location(
+                            dest, latitude=data["lat"], longitude=data["lon"],
+                            message_thread_id=thread, disable_notification=silent,
+                        )
+                    elif kind == "poll":
+                        opts = data["options"]
+                        try:
+                            from aiogram.types import InputPollOption
+                            opts = [InputPollOption(text=o) for o in opts]
+                        except Exception:
+                            pass
+                        sent = await self.bot.send_poll(
+                            dest, question=data["question"],
+                            options=opts, is_anonymous=True,
+                            message_thread_id=thread, disable_notification=silent,
+                        )
+                    else:
+                        continue
+                    records.append((sent.message_id, "media"))
                 except Exception:
-                    logger.debug("diag dump failed", exc_info=True)
-            sent = await self.bot.send_message(
-                dest, body or "📭 (пустое сообщение)",
-                message_thread_id=thread, disable_notification=silent,
-            )
-            records.append((sent.message_id, "text"))
+                    logger.info("[%s] спец-вложение %s не отправить",
+                                self.name, kind, exc_info=True)
 
-        # Кнопки бота MAX вешаем на первое отправленное сообщение.
-        kb = self._kb_from_max(message)
-        if kb is not None and records:
-            try:
-                await self.bot.edit_message_reply_markup(
-                    chat_id=dest, message_id=records[0][0], reply_markup=kb,
+            if not records:
+                if message.chat_id not in self._diag_empty:
+                    self._diag_empty.add(message.chat_id)
+                    try:
+                        extra = getattr(message, "model_extra", None) or {}
+                        # Раз на чат: редкое событие, а разбираться без него нечем.
+                        logger.info(
+                            "[%s] DIAG пустое сообщение chat=%s type=%s "
+                            "extra_keys=%s reaction_info=%r link=%r",
+                            self.name, message.chat_id, message.type,
+                            list(extra.keys()),
+                            getattr(message, "reaction_info", None),
+                            str(extra.get("link"))[:800],
+                        )
+                    except Exception:
+                        logger.debug("diag dump failed", exc_info=True)
+                sent = await self.bot.send_message(
+                    dest, body or "📭 (пустое сообщение)",
+                    message_thread_id=thread, disable_notification=silent,
                 )
-                self._remember_kb(dest, records[0][0], kb)
-            except Exception:
-                logger.info("[%s] не прикрепить клавиатуру MAX",
-                            self.name, exc_info=True)
+                records.append((sent.message_id, "text"))
 
-        for mid, role in records:
-            # Текст храним у несущей роли — чтобы потом дописать реакции.
-            await self.storage.remember_msg(
-                message.chat_id, message.id, dest, mid, role,
-                body=(body if role in ("text", "caption") else None),
-            )
-        await self.storage.set_last_message(message.chat_id, message.id)
-        self._sent_since_trim += 1
-        if self._sent_since_trim >= 500:
-            self._sent_since_trim = 0
-            await self.storage.trim_msg_map(20000)
+            # Кнопки бота MAX вешаем на первое отправленное сообщение.
+            kb = self._kb_from_max(message)
+            if kb is not None and records:
+                try:
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=dest, message_id=records[0][0], reply_markup=kb,
+                    )
+                    self._remember_kb(dest, records[0][0], kb)
+                except Exception:
+                    logger.info("[%s] не прикрепить клавиатуру MAX",
+                                self.name, exc_info=True)
 
-        # Telegram авто-закрепляет первое сообщение новой темы — снимаем.
-        if message.chat_id in self._fresh_topics:
-            self._fresh_topics.discard(message.chat_id)
-            try:
-                await self.bot.unpin_all_forum_topic_messages(dest, thread)
-            except Exception:
-                logger.debug("unpin темы не удался", exc_info=True)
+            for mid, role in records:
+                # Текст храним у несущей роли — чтобы потом дописать реакции.
+                await self.storage.remember_msg(
+                    message.chat_id, message.id, dest, mid, role,
+                    body=(body if role in ("text", "caption") else None),
+                )
+            await self.storage.set_last_message(message.chat_id, message.id)
+            self._sent_since_trim += 1
+            if self._sent_since_trim >= 500:
+                self._sent_since_trim = 0
+                await self.storage.trim_msg_map(20000)
+
+            # Telegram авто-закрепляет первое сообщение новой темы — снимаем.
+            if message.chat_id in self._fresh_topics:
+                self._fresh_topics.discard(message.chat_id)
+                try:
+                    await self.bot.unpin_all_forum_topic_messages(dest, thread)
+                except Exception:
+                    logger.debug("unpin темы не удался", exc_info=True)
+        finally:
+            for _kind, _name, data in media:
+                if isinstance(data, str):
+                    _remove_quietly(data)
 
     async def _collect_incoming_media(
         self, message: Message
@@ -1225,9 +1254,9 @@ class Account:
 
     async def _collect_nested_media(
         self, nested: dict, src_chat_id, src_msg_id
-    ) -> tuple[list[tuple[str, str, bytes]], list[str]]:
+    ) -> tuple[list[tuple[str, str, bytes | str]], list[str]]:
         """Вложения вложенного (пересланного) сообщения."""
-        result: list[tuple[str, str, bytes]] = []
+        result: list[tuple[str, str, bytes | str]] = []
         notes: list[str] = []
         for a in nested.get("attaches", []) or []:
             if not isinstance(a, dict):
@@ -1273,8 +1302,13 @@ class Account:
                 notes.append("📎 вложение")
         return result, notes
 
-    async def _fetch_by_id(self, kind, chat_id, msg_id, attach_id) -> bytes | None:
-        """Тянет файл/видео пересланного по его родному чату (если есть доступ)."""
+    async def _fetch_by_id(
+        self, kind, chat_id, msg_id, attach_id
+    ) -> bytes | str | None:
+        """Тянет файл/видео пересланного по его родному чату (если есть доступ).
+
+        Крупное возвращается путём к временному файлу — как и в _fetch.
+        """
         if not (chat_id and msg_id and attach_id):
             return None
         try:
@@ -1287,48 +1321,96 @@ class Account:
                     chat_id, msg_id, attach_id
                 )
             if info and info.url:
-                return await self._download(info.url)
+                data, _ = await self._fetch(info.url)
+                return data
         except Exception:
             logger.debug("forward %s fetch failed", kind, exc_info=True)
         return None
 
-    async def _fetch(self, url: str) -> tuple[bytes | None, str | None]:
-        """Качает вложение в память. Возвращает (данные, причина отказа).
+    @property
+    def upload_limit(self) -> int:
+        """Сколько байт можно отправить в Telegram (зависит от Bot API)."""
+        return self.manager.config.upload_limit
+
+    def _tmp_dir(self) -> str:
+        path = os.path.join(self.manager.config.work_dir, "tmp")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    async def _fetch(self, url: str) -> tuple[bytes | str | None, str | None]:
+        """Качает вложение. Возвращает (данные, причина отказа).
+
+        Данные — байты для небольших файлов или путь к временному файлу для
+        крупных: держать в памяти видео на гигабайт нельзя, процесс упрётся
+        в MemoryMax и уронит все аккаунты разом. Временный файл удаляет тот,
+        кто его отправил (см. _deliver).
 
         Причина нужна, чтобы вместо «пустого сообщения» показать пометку:
-        иначе непонятно, почему вложение не доехало. Размер ограничиваем —
-        без лимита одно большое видео выедает память процесса, а вместе с ним
-        падают все аккаунты на сервере.
+        иначе непонятно, почему вложение не доехало.
         """
-        too_big = f"больше {TG_UPLOAD_LIMIT // 1024 // 1024} МБ, Telegram не примет"
+        limit = self.upload_limit
+        too_big = f"больше {human_size(limit)}, Telegram не примет"
         async with self.http.get(url) as resp:
             if resp.status != 200:
                 logger.warning("Скачивание %s -> HTTP %s", url, resp.status)
                 return None, "не удалось скачать"
 
             declared = resp.content_length
-            if declared and declared > TG_UPLOAD_LIMIT:
+            if declared and declared > limit:
                 logger.info(
-                    "[%s] вложение %s МБ больше лимита — пропускаем",
-                    self.name, declared // 1024 // 1024,
+                    "[%s] вложение %s больше лимита — пропускаем",
+                    self.name, human_size(declared),
                 )
-                return None, f"{declared // 1024 // 1024} МБ — {too_big}"
+                return None, f"{human_size(declared)} — {too_big}"
 
-            chunks: list[bytes] = []
+            buffer = bytearray()
+            path: str | None = None
+            sink = None
             size = 0
-            async for chunk in resp.content.iter_chunked(64 * 1024):
-                size += len(chunk)
-                if size > TG_UPLOAD_LIMIT:
-                    logger.info(
-                        "[%s] вложение превысило лимит на загрузке — пропускаем",
-                        self.name,
-                    )
-                    return None, too_big
-                chunks.append(chunk)
-            return b"".join(chunks), None
+            done = False
+            try:
+                async for chunk in resp.content.iter_chunked(256 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        logger.info(
+                            "[%s] вложение превысило лимит на загрузке — пропускаем",
+                            self.name,
+                        )
+                        return None, too_big
+                    if sink is None and size > MEMORY_FILE_LIMIT:
+                        # Файл оказался крупным — дальше пишем на диск.
+                        fd, path = tempfile.mkstemp(
+                            dir=self._tmp_dir(), prefix="max-", suffix=".part"
+                        )
+                        sink = os.fdopen(fd, "wb")
+                        sink.write(buffer)
+                        buffer = bytearray()
+                    if sink is not None:
+                        sink.write(chunk)
+                    else:
+                        buffer.extend(chunk)
+                done = True
+            finally:
+                if sink is not None:
+                    sink.close()
+                # Любой выход, кроме успешного (лимит, обрыв, отмена), —
+                # недокачанный файл на диске никому не нужен.
+                if path and not done:
+                    _remove_quietly(path)
+
+            if path:
+                return path, None
+            return bytes(buffer), None
 
     async def _download(self, url: str) -> bytes | None:
+        """Как _fetch, но всегда байтами — для мелочи вроде аватаров."""
         data, _ = await self._fetch(url)
+        if isinstance(data, str):
+            try:
+                with open(data, "rb") as f:
+                    return f.read()
+            finally:
+                _remove_quietly(data)
         return data
 
     async def _max_invoke(self, opcode: int, payload: dict) -> dict | None:
@@ -2098,22 +2180,34 @@ class Account:
             return
         text = message.text or message.caption or ""
         text = unescape_command(text)
-        attachments = await self._collect_outgoing_media(message)
-        if not text and not attachments:
-            return
+
+        for obj in (message.document, message.video):
+            refusal = self._too_big_for_tg_download(obj) if obj else None
+            if refusal:
+                await message.reply(refusal)
+                return
+
+        tmp_files: list[str] = []
         try:
-            sent = await self.client.send_message(
-                chat_id=max_chat_id, text=text,
-                attachments=attachments or None,
-            )
-        except ApiError as e:
-            reason = (
-                getattr(e, "localized_message", None)
-                or getattr(e, "message", None) or str(e)
-            )
-            logger.warning("[%s] MAX отклонил отправку: %s", self.name, reason)
-            await message.reply(f"⚠️ MAX не принял сообщение: {reason}")
-            return
+            attachments = await self._collect_outgoing_media(message, tmp_files)
+            if not text and not attachments:
+                return
+            try:
+                sent = await self.client.send_message(
+                    chat_id=max_chat_id, text=text,
+                    attachments=attachments or None,
+                )
+            except ApiError as e:
+                reason = (
+                    getattr(e, "localized_message", None)
+                    or getattr(e, "message", None) or str(e)
+                )
+                logger.warning("[%s] MAX отклонил отправку: %s", self.name, reason)
+                await message.reply(f"⚠️ MAX не принял сообщение: {reason}")
+                return
+        finally:
+            for path in tmp_files:
+                _remove_quietly(path)
         # Запоминаем связь со своим (исходящим) сообщением — чтобы показать
         # реакции собеседника на него. Это сообщение ПОЛЬЗОВАТЕЛЯ, поэтому на
         # него бот может поставить видимую реакцию (роль 'user').
@@ -2134,22 +2228,41 @@ class Account:
         # Успешная отправка — без подтверждения (👍 убрали). Об ошибке выше
         # пользователь узнаёт отдельным ответом.
 
+    def _too_big_for_tg_download(self, obj) -> str | None:
+        """Текст отказа, если файл из Telegram больше, чем бот может скачать.
+
+        Облачный Bot API отдаёт боту только файлы до 20 МБ и на большие
+        отвечает невнятной ошибкой — проверяем размер заранее.
+        """
+        size = getattr(obj, "file_size", None) or 0
+        limit = self.manager.config.download_limit
+        if size <= limit:
+            return None
+        text = (
+            f"⚠️ Файл {human_size(size)} — бот может забрать из Telegram "
+            f"не больше {human_size(limit)}, в MAX он не ушёл."
+        )
+        if not self.manager.config.telegram_api_url:
+            text += "\n\nЛимит снимается своим Bot API — см. README, «Большие файлы»."
+        return text
+
     async def _collect_outgoing_media(
-        self, message: TgMessage
+        self, message: TgMessage, tmp_files: list[str]
     ) -> list[Photo | File | Video]:
+        """Вложения для MAX. Крупные качаются на диск — пути в tmp_files."""
         attachments: list[Photo | File | Video] = []
         if message.photo:
             data = await self._tg_download(message.photo[-1])
             attachments.append(Photo(raw=data, name="photo.jpg"))
         if message.document:
-            data = await self._tg_download(message.document)
+            path = await self._tg_download_to_file(message.document, tmp_files)
             attachments.append(
-                File(raw=data, name=message.document.file_name or "file")
+                File(path=path, name=message.document.file_name or "file")
             )
         if message.video:
-            data = await self._tg_download(message.video)
+            path = await self._tg_download_to_file(message.video, tmp_files)
             attachments.append(
-                Video(raw=data, name=message.video.file_name or "video.mp4")
+                Video(path=path, name=message.video.file_name or "video.mp4")
             )
         return attachments
 
@@ -2158,13 +2271,37 @@ class Account:
         assert buffer is not None
         return buffer.read()
 
+    async def _tg_download_to_file(self, downloadable, tmp_files: list[str]) -> str:
+        """Качает файл из Telegram на диск: PyMax зальёт его в MAX потоком."""
+        fd, path = tempfile.mkstemp(dir=self._tmp_dir(), prefix="tg-", suffix=".part")
+        os.close(fd)
+        tmp_files.append(path)
+        await self.bot.download(downloadable, destination=path)
+        return path
+
 
 class Manager:
     """Общий бот: онбординг аккаунтов, маршрутизация, жизненный цикл."""
 
+    @staticmethod
+    def _make_session(config: Config) -> AiohttpSession:
+        """Сессия бота: облачный Bot API или свой сервер в режиме --local.
+
+        Свой сервер снимает лимит в 50 МБ на отправку и 20 МБ на скачивание.
+        Файлы такого размера уходят дольше стандартной минуты, поэтому и
+        таймаут для него больше.
+        """
+        if not config.telegram_api_url:
+            return AiohttpSession()
+        logger.info("Bot API: свой сервер %s", config.telegram_api_url)
+        return AiohttpSession(
+            api=TelegramAPIServer.from_base(config.telegram_api_url, is_local=True),
+            timeout=LOCAL_API_TIMEOUT,
+        )
+
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.bot = Bot(config.telegram_token)
+        self.bot = Bot(config.telegram_token, session=self._make_session(config))
         # Авто-ретрай при flood-control Telegram (429).
         self.bot.session.middleware(_retry_after_middleware)
         self.dp = Dispatcher()
@@ -2260,6 +2397,21 @@ class Manager:
 
     def _session_name(self, acc: dict) -> str:
         return acc["session"] or f"acc_{acc['id']}.db"
+
+    def _clean_tmp_dir(self) -> None:
+        """Удаляет временные файлы, брошенные при аварийной остановке.
+
+        Пересылка крупных вложений идёт через work_dir/tmp; если процесс
+        убили посреди отправки, гигабайтные куски иначе копились бы вечно.
+        """
+        tmp_dir = os.path.join(self.config.work_dir, "tmp")
+        if not os.path.isdir(tmp_dir):
+            return
+        leftovers = glob.glob(os.path.join(tmp_dir, "*.part"))
+        for path in leftovers:
+            _remove_quietly(path)
+        if leftovers:
+            logger.info("Удалено брошенных временных файлов: %d", len(leftovers))
 
     def _secure_work_dir(self) -> None:
         """Закрывает доступ к базам от других пользователей системы."""
@@ -2983,7 +3135,7 @@ class Manager:
                 await message.reply(f"❌ Бэкап не удался: {e}")
                 return
             size = os.path.getsize(path)
-            if size <= TG_UPLOAD_LIMIT:
+            if size <= self.config.upload_limit:
                 await message.answer_document(
                     FSInputFile(path),
                     caption=f"📦 Бэкап ({size // 1024} КБ)",
@@ -3958,7 +4110,7 @@ class Manager:
                 await cb.message.answer(f"❌ Бэкап не удался: {e}")
                 return
             size = os.path.getsize(path)
-            if size <= TG_UPLOAD_LIMIT:
+            if size <= self.config.upload_limit:
                 await cb.message.answer_document(
                     FSInputFile(path), caption=f"📦 Бэкап ({size // 1024} КБ)"
                 )
@@ -4192,6 +4344,7 @@ class Manager:
         self.http = aiohttp.ClientSession()
         self.registry = await Registry.create(self.config.registry_db)
         self._secure_work_dir()
+        self._clean_tmp_dir()
         await self._migrate_legacy()
 
         for acc in await self.registry.list_all():

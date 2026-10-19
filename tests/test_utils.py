@@ -3,6 +3,8 @@ import pytest
 from utils import (
     MAX_LINK_RE,
     describe_control_event,
+    file_limits,
+    human_size,
     is_bot_contact,
     login_failure_reason,
     mask_phone,
@@ -257,3 +259,44 @@ class TestLoginFailureReason:
     def test_network_errors_are_not_login_failures(self, exc):
         # Такое лечится переподключением, вмешательство человека не нужно.
         assert login_failure_reason(exc) is None
+
+
+class TestFileLimits:
+    MB = 1024 * 1024
+
+    def test_cloud_api(self):
+        # Облако: отправка до 50 МБ (с запасом — 45), скачивание до 20 МБ.
+        assert file_limits(local_api=False) == (45 * self.MB, 20 * self.MB)
+
+    def test_local_api_lifts_both(self):
+        upload, download = file_limits(local_api=True)
+        assert upload == download == 1900 * self.MB
+
+    def test_override_lowers_the_cap(self):
+        # Например, когда на сервере мало места под временные файлы.
+        assert file_limits(local_api=True, override_mb=500) == (
+            500 * self.MB, 500 * self.MB,
+        )
+
+    def test_override_cannot_exceed_server(self):
+        # Облако такой файл всё равно отклонит.
+        assert file_limits(local_api=False, override_mb=500) == (
+            45 * self.MB, 20 * self.MB,
+        )
+
+    @pytest.mark.parametrize("override", [None, 0, -5])
+    def test_empty_override_is_ignored(self, override):
+        assert file_limits(local_api=True, override_mb=override) == (
+            1900 * self.MB, 1900 * self.MB,
+        )
+
+
+class TestHumanSize:
+    @pytest.mark.parametrize("size,expected", [
+        (512, "1 КБ"),
+        (830 * 1024, "830 КБ"),
+        (62 * 1024 * 1024, "62 МБ"),
+        (int(1.4 * 1024 ** 3), "1.4 ГБ"),
+    ])
+    def test_formats(self, size, expected):
+        assert human_size(size) == expected

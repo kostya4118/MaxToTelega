@@ -9,7 +9,44 @@ from __future__ import annotations
 import re
 
 TG_CAPTION_LIMIT = 1024
-TG_UPLOAD_LIMIT = 45 * 1024 * 1024  # запас под лимит бота Telegram (~50 МБ)
+
+_MB = 1024 * 1024
+# Облачный Bot API: бот отправляет до 50 МБ и скачивает до 20 МБ.
+CLOUD_UPLOAD_LIMIT = 45 * _MB      # с запасом под накладные расходы
+CLOUD_DOWNLOAD_LIMIT = 20 * _MB
+# Свой Bot API в режиме --local: отправка до 2000 МБ, скачивание без лимита.
+LOCAL_FILE_LIMIT = 1900 * _MB
+# Крупнее этого вложение идёт через временный файл, а не держится в памяти.
+MEMORY_FILE_LIMIT = 20 * _MB
+
+# Старое имя: лимит облачного API на отправку.
+TG_UPLOAD_LIMIT = CLOUD_UPLOAD_LIMIT
+
+
+def file_limits(local_api: bool, override_mb: int | None = None) -> tuple[int, int]:
+    """Лимиты (отправка в Telegram, скачивание из Telegram) в байтах.
+
+    override_mb задаёт потолок меньше возможностей сервера — например, когда
+    на диске мало места. Больше возможностей сервера поднять нельзя: Telegram
+    такой файл всё равно отклонит.
+    """
+    if local_api:
+        upload = download = LOCAL_FILE_LIMIT
+    else:
+        upload, download = CLOUD_UPLOAD_LIMIT, CLOUD_DOWNLOAD_LIMIT
+    if override_mb and override_mb > 0:
+        cap = override_mb * _MB
+        upload, download = min(upload, cap), min(download, cap)
+    return upload, download
+
+
+def human_size(size: int) -> str:
+    """«1.4 ГБ», «62 МБ», «830 КБ» — для сообщений пользователю."""
+    if size >= 1024 * _MB:
+        return f"{size / 1024 / _MB:.1f} ГБ"
+    if size >= _MB:
+        return f"{size // _MB} МБ"
+    return f"{max(1, size // 1024)} КБ"
 
 PHONE_RE = re.compile(r"^\+\d{7,15}$")
 

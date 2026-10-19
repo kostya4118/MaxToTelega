@@ -40,6 +40,14 @@ if [ -z "${BOT_TOKEN:-}" ] && [ -r "${BRIDGE_DIR}/.env" ]; then
     BOT_TOKEN=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "${BRIDGE_DIR}/.env" | tr -d '"'"'"' \r')
 fi
 
+# Если мост ходит через свой Bot API, облачный для этого бота отключён
+# (logOut) — рассылка должна идти туда же, иначе молча не дойдёт.
+if [ -z "${TELEGRAM_API_URL:-}" ] && [ -r "${BRIDGE_DIR}/.env" ]; then
+    TELEGRAM_API_URL=$(sed -n 's/^TELEGRAM_API_URL=//p' "${BRIDGE_DIR}/.env" | tr -d '"'"'"' \r')
+fi
+API_BASE="${TELEGRAM_API_URL:-https://api.telegram.org}"
+API_BASE="${API_BASE%/}"
+
 mkdir -p "$DIR"
 
 # Собирает config.toml из всех непустых файлов секретов.
@@ -165,7 +173,7 @@ if [ -z "${BOT_TOKEN:-}" ]; then
 elif [ -f "$SUBS_FILE" ]; then
     while IFS= read -r chat_id || [ -n "$chat_id" ]; do
         [ -z "$chat_id" ] && continue
-        curl -s "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+        curl -s "${API_BASE}/bot${BOT_TOKEN}/sendMessage" \
           --data-urlencode "chat_id=${chat_id}" \
           --data-urlencode "text=${MESSAGE}" > /dev/null
     done < "$SUBS_FILE"
