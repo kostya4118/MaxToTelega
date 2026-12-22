@@ -4,6 +4,7 @@ from utils import (
     MAX_LINK_RE,
     describe_control_event,
     file_limits,
+    fill_missing_sticker_time,
     human_size,
     is_bot_contact,
     login_failure_reason,
@@ -17,6 +18,19 @@ from utils import (
     unescape_command,
     username_from_link,
 )
+
+
+def test_login_sync_fills_only_missing_sticker_time():
+    missing_time = {"_type": "STICKER", "stickerId": 12}
+    existing_time = {"_type": "STICKER", "stickerId": 13, "time": 456}
+    photo = {"_type": "PHOTO"}
+    payload = {"chats": [{"lastMessage": {"attaches": [missing_time, existing_time, photo]}}]}
+
+    fill_missing_sticker_time(payload)
+
+    assert missing_time["time"] == 0
+    assert existing_time["time"] == 456
+    assert "time" not in photo
 
 
 class TestNormalizePhone:

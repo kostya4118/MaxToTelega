@@ -52,6 +52,7 @@ from pymax import (
     Photo,
     Video,
 )
+from pymax.protocol import Opcode
 from pymax.types import User as MaxUser
 from pymax.types.domain import (
     AudioAttachment,
@@ -82,6 +83,7 @@ from utils import (
     PHONE_RE,
     TG_CAPTION_LIMIT,
     describe_control_event,
+    fill_missing_sticker_time,
     human_size,
     is_bot_contact,
     login_failure_reason,
@@ -243,6 +245,23 @@ class TelegramAuth:
         if hint:
             prompt += f" (подсказка: {hint})"
         return await self._m.await_input(self._tg, "password", prompt + ":")
+
+
+class BridgeMaxClient(Client):
+    """Исправляет неполные вложения до проверки ответа на вход в PyMax."""
+
+    def _build_app(self):
+        app = super()._build_app()
+        invoke = app.invoke
+
+        async def invoke_with_sticker_time(opcode, *args, **kwargs):
+            response = await invoke(opcode, *args, **kwargs)
+            if opcode == Opcode.LOGIN:
+                fill_missing_sticker_time(response.payload)
+            return response
+
+        app.invoke = invoke_with_sticker_time
+        return app
 
 
 class Account:
@@ -2426,7 +2445,7 @@ class Manager:
     def _build_client(self, acc: dict) -> Client:
         auth = TelegramAuth(self, acc["owner_tg_id"])
         extra = ExtraConfig(proxy=acc["proxy"]) if acc["proxy"] else None
-        client = Client(
+        client = BridgeMaxClient(
             phone=acc["phone"],
             work_dir=self.config.work_dir,
             session_name=self._session_name(acc),

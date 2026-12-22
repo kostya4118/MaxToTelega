@@ -23,6 +23,19 @@ MEMORY_FILE_LIMIT = 20 * _MB
 TG_UPLOAD_LIMIT = CLOUD_UPLOAD_LIMIT
 
 
+def fill_missing_sticker_time(value: object) -> None:
+    """Дополняет стикеры в ответе MAX на вход для модели PyMax."""
+    if isinstance(value, dict):
+        if value.get("_type") == "STICKER":
+            # MAX иногда опускает версию стикера. Мост её не использует.
+            value.setdefault("time", 0)
+        for item in value.values():
+            fill_missing_sticker_time(item)
+    elif isinstance(value, list):
+        for item in value:
+            fill_missing_sticker_time(item)
+
+
 def file_limits(local_api: bool, override_mb: int | None = None) -> tuple[int, int]:
     """Лимиты (отправка в Telegram, скачивание из Telegram) в байтах.
 
