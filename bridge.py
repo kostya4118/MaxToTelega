@@ -295,6 +295,7 @@ class Account:
         self.manager = manager
         self.forward_groups = forward_groups
         self._chat_cache: dict[int, object] = {}
+        self._name_refresh_after: dict[int, float] = {}
         self._topic_lock = asyncio.Lock()
         self._warned_no_group = False
         self._diag_empty: set[int] = set()
@@ -329,13 +330,17 @@ class Account:
 
     @staticmethod
     def _name_of(user) -> str | None:
-        if user and user.names:
-            n = user.names[0]
-            label = n.name or " ".join(
-                p for p in (n.first_name, n.last_name) if p
-            )
-            return label or None
-        return None
+        fallback = None
+        for name in user.names if user else ():
+            first = (name.first_name or "").strip()
+            last = (name.last_name or "").strip()
+            display = (name.name or "").strip()
+            if first and last:
+                return f"{first} {last}"
+            if display != first and len(display.split()) > 1:
+                return display
+            fallback = fallback or display or first or last
+        return fallback
 
     @classmethod
     def _label_for(cls, user, user_id: int) -> str:
@@ -350,7 +355,7 @@ class Account:
                 return f"+{user.phone}"
         return f"ID {user_id}"
 
-    async def _user_name(self, user_id: int) -> str:
+    async def _user_name(self, user_id: int, *, refresh_short: bool = False) -> str:
         user = self.client.get_cached_user(user_id)
         if user is None:
             try:
@@ -358,6 +363,15 @@ class Account:
             except Exception:
                 logger.debug("get_user(%s) не удался", user_id, exc_info=True)
                 user = None
+        elif refresh_short and len((self._name_of(user) or "").split()) < 2:
+            now = time.monotonic()
+            if now >= self._name_refresh_after.get(user_id, 0):
+                self._name_refresh_after[user_id] = now + 3600
+                try:
+                    users = await self.client.fetch_users([user_id])
+                    user = next((profile for profile in users if profile.id == user_id), user)
+                except Exception:
+                    logger.debug("Не удалось обновить имя MAX", exc_info=True)
         return self._label_for(user, user_id)
 
     async def _get_chat(self, chat_id: int):
@@ -382,14 +396,18 @@ class Account:
         chat = await self._get_chat(chat_id)
         if chat is None:
             return f"чат {chat_id}"
-        if chat.title:
+        if chat.title and chat.type != ChatType.DIALOG:
             return chat.title
         for uid in chat.participants or {}:
             if uid != self._my_id():
-                name = await self._user_name(uid)
+                name = await self._user_name(uid, refresh_short=chat.type == ChatType.DIALOG)
                 if not self._is_fallback_name(name):
-                    return name
+                    if not chat.title or name.casefold().startswith(chat.title.casefold() + " "):
+                        return name
+                    return chat.title
                 break
+        if chat.title:
+            return chat.title
         if getattr(chat, "has_bots", False):
             return f"🤖 бот {chat_id}"
         return f"чат {chat_id}"
@@ -424,12 +442,17 @@ class Account:
             )
             return topic.message_thread_id
 
-    async def _maybe_rename_topic(self, max_chat_id: int, thread: int) -> None:
-        current = await self.storage.get_topic_title(max_chat_id)
-        if current and not self._is_fallback_name(current):
+    async def _maybe_rename_topic(self, max_chat_id: int, thread: int, chat) -> None:
+        current = (await self.storage.get_topic_title(max_chat_id) or "").strip()
+        short_dialog_name = (
+            getattr(chat, "type", None) == ChatType.DIALOG and len(current.split()) == 1
+        )
+        if current and not self._is_fallback_name(current) and not short_dialog_name:
             return
         desired = (await self._chat_title_by_id(max_chat_id))[:128]
         if desired == current or self._is_fallback_name(desired):
+            return
+        if short_dialog_name and not desired.casefold().startswith(current.casefold() + " "):
             return
         try:
             await self.bot.edit_forum_topic(self.group_id, thread, name=desired)
@@ -727,7 +750,7 @@ class Account:
         thread = await self._ensure_thread(message.chat_id, chat)
         if thread is None:
             return
-        await self._maybe_rename_topic(message.chat_id, thread)
+        await self._maybe_rename_topic(message.chat_id, thread, chat)
 
         try:
             await self._deliver(message, chat, is_group, dest, thread)
@@ -1273,14 +1296,16 @@ class Account:
         """Разбирает вложенное сообщение пересылки или ответа."""
         extra = getattr(message, "model_extra", None) or {}
         typed_link = getattr(message, "link", None)
-        link = typed_link.model_dump(mode="json", by_alias=True) if typed_link else extra.get("link")
+        # Превью фото может содержать произвольные байты, оставляем их как есть.
+        link = typed_link.model_dump(by_alias=True) if typed_link else extra.get("link")
         if not isinstance(link, dict):
             return [], []
         nested = link.get("message")
         if not isinstance(nested, dict):
             return [], []
 
-        ltype = str(link.get("type") or "").upper()
+        kind = link.get("type")
+        ltype = str(getattr(kind, "value", kind) or "").upper()
         orig = nested.get("sender")
         who = await self._user_name(orig) if isinstance(orig, int) else None
         parts: list[str] = []
@@ -1309,7 +1334,8 @@ class Account:
         for a in nested.get("attaches", []) or []:
             if not isinstance(a, dict):
                 continue
-            t = str(a.get("_type") or "").upper()
+            kind = a.get("_type")
+            t = str(getattr(kind, "value", kind) or "").upper()
             try:
                 if t == "PHOTO" and a.get("baseUrl"):
                     data, why = await self._fetch_media(a["baseUrl"], "photo.jpg")
