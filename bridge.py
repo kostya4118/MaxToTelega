@@ -38,6 +38,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    LinkPreviewOptions,
     MessageReactionUpdated,
     ReactionTypeEmoji,
 )
@@ -75,6 +76,7 @@ from backup import (
     secure_file,
 )
 from config import Config
+from downloads import DOWNLOAD_LIMIT, DownloadCache, DownloadLink
 from registry import Registry
 from storage import Storage
 from utils import (
@@ -691,8 +693,9 @@ class Account:
         # Реакции в этой версии MAX приходят как «пустое» сообщение с
         # обновлённым reaction_info. Не постим пустышку — зеркалим реакцию.
         extra = getattr(message, "model_extra", None) or {}
-        has_content = bool(message.text) or bool(message.attaches) or isinstance(
-            extra.get("link"), dict
+        has_content = (
+            bool(message.text) or bool(message.attaches)
+            or bool(getattr(message, "link", None)) or isinstance(extra.get("link"), dict)
         )
         ri = getattr(message, "reaction_info", None)
         if ri is not None and not has_content:
@@ -761,13 +764,14 @@ class Account:
 
         # Крупные вложения лежат во временных файлах — удаляем их, что бы
         # ни случилось с отправкой.
-        media: list[tuple[str, str, bytes | str]] = []
+        media: list[tuple[str, str, bytes | str | DownloadLink]] = []
+        published: set[DownloadLink] = set()
         try:
             media, notes, specials = await self._collect_incoming_media(message)
-            if not message.text and notes:
+            if not message.text or not media:
                 parts.extend(notes)
 
-            # Пересланное / ответ: контент лежит во вложенном message (extra "link").
+            # Пересланное сообщение или ответ могут содержать свои вложения.
             fwd_media, fwd_parts = await self._collect_forward(message)
             if fwd_media or fwd_parts:
                 parts.extend(fwd_parts)
@@ -790,8 +794,16 @@ class Account:
                 caption = None
                 caption_used = True
 
-            album = [m for m in media if m[0] in ("photo", "video")]
-            others = [m for m in media if m[0] not in ("photo", "video")]
+            album = []
+            others = []
+            links = []
+            for item in media:
+                if isinstance(item[2], DownloadLink):
+                    links.append((item[1], item[2]))
+                elif item[0] in ("photo", "video"):
+                    album.append(item)
+                else:
+                    others.append(item)
 
             if album:
                 cap = None if caption_used else caption
@@ -896,8 +908,8 @@ class Account:
                     logger.info("[%s] спец-вложение %s не отправить",
                                 self.name, kind, exc_info=True)
 
-            if not records:
-                if message.chat_id not in self._diag_empty:
+            if (not records and not links) or (links and body and not caption_used):
+                if not links and message.chat_id not in self._diag_empty:
                     self._diag_empty.add(message.chat_id)
                     try:
                         extra = getattr(message, "model_extra", None) or {}
@@ -917,6 +929,15 @@ class Account:
                     message_thread_id=thread, disable_notification=silent,
                 )
                 records.append((sent.message_id, "text"))
+
+            for filename, link in links:
+                sent = await self.bot.send_message(
+                    dest, f"📎 {filename[:180]}\nСкачать (ссылка действует 24 часа)\n{link.url}",
+                    message_thread_id=thread, disable_notification=silent,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                published.add(link)
+                records.append((sent.message_id, "media"))
 
             # Кнопки бота MAX вешаем на первое отправленное сообщение.
             kb = self._kb_from_max(message)
@@ -953,17 +974,19 @@ class Account:
             for _kind, _name, data in media:
                 if isinstance(data, str):
                     _remove_quietly(data)
+                elif isinstance(data, DownloadLink) and data not in published:
+                    _remove_quietly(str(self.manager.downloads.root / data.token))
 
     async def _collect_incoming_media(
         self, message: Message
-    ) -> tuple[list[tuple[str, str, bytes]], list[str], list[tuple[str, dict]]]:
-        result: list[tuple[str, str, bytes]] = []
+    ) -> tuple[list[tuple[str, str, bytes | str | DownloadLink]], list[str], list[tuple[str, dict]]]:
+        result: list[tuple[str, str, bytes | str | DownloadLink]] = []
         notes: list[str] = []
         specials: list[tuple[str, dict]] = []  # ('contact'|'location'|'poll', data)
         for attach in message.attaches:
             try:
                 if isinstance(attach, PhotoAttachment):
-                    data, why = await self._fetch(attach.base_url)
+                    data, why = await self._fetch_media(attach.base_url, "photo.jpg")
                     if data:
                         result.append(("photo", "photo.jpg", data))
                     else:
@@ -973,7 +996,7 @@ class Account:
                         message.chat_id, message.id, attach.video_id
                     )
                     if info and info.url:
-                        data, why = await self._fetch(info.url)
+                        data, why = await self._fetch_media(info.url, "video.mp4")
                         if data:
                             result.append(("video", "video.mp4", data))
                         else:
@@ -985,7 +1008,7 @@ class Account:
                         message.chat_id, message.id, attach.file_id
                     )
                     if info and info.url:
-                        data, why = await self._fetch(info.url)
+                        data, why = await self._fetch_media(info.url, attach.name or "file")
                         if data:
                             result.append(("document", attach.name or "file", data))
                         else:
@@ -1001,11 +1024,11 @@ class Account:
                     else:
                         notes.append("🩷 стикер")
                 elif isinstance(attach, AudioAttachment):
-                    data = await self._download(attach.url) if attach.url else None
+                    data, why = await self._fetch_media(attach.url, "audio.mp3") if attach.url else (None, None)
                     if data:
                         result.append(("audio", "audio.mp3", data))
                     else:
-                        notes.append("🎤 голосовое / аудио")
+                        notes.append(f"🎤 голосовое / аудио — {why}" if why else "🎤 голосовое / аудио")
                 elif isinstance(attach, ContactAttachment):
                     nm = attach.name or " ".join(
                         p for p in (attach.first_name, attach.last_name) if p
@@ -1246,10 +1269,11 @@ class Account:
 
     async def _collect_forward(
         self, message: Message
-    ) -> tuple[list[tuple[str, str, bytes]], list[str]]:
-        """Разбирает пересланное/ответ из extra-поля 'link' (вложенный message)."""
+    ) -> tuple[list[tuple[str, str, bytes | str | DownloadLink]], list[str]]:
+        """Разбирает вложенное сообщение пересылки или ответа."""
         extra = getattr(message, "model_extra", None) or {}
-        link = extra.get("link")
+        typed_link = getattr(message, "link", None)
+        link = typed_link.model_dump(mode="json", by_alias=True) if typed_link else extra.get("link")
         if not isinstance(link, dict):
             return [], []
         nested = link.get("message")
@@ -1268,7 +1292,7 @@ class Account:
         if ntext:
             parts.append(ntext)
 
-        src_chat_id = link.get("chatId")
+        src_chat_id = link.get("chatId") or nested.get("chatId")
         src_msg_id = nested.get("id")
         media, notes = await self._collect_nested_media(
             nested, src_chat_id, src_msg_id
@@ -1278,9 +1302,9 @@ class Account:
 
     async def _collect_nested_media(
         self, nested: dict, src_chat_id, src_msg_id
-    ) -> tuple[list[tuple[str, str, bytes | str]], list[str]]:
+    ) -> tuple[list[tuple[str, str, bytes | str | DownloadLink]], list[str]]:
         """Вложения вложенного (пересланного) сообщения."""
-        result: list[tuple[str, str, bytes | str]] = []
+        result: list[tuple[str, str, bytes | str | DownloadLink]] = []
         notes: list[str] = []
         for a in nested.get("attaches", []) or []:
             if not isinstance(a, dict):
@@ -1288,35 +1312,40 @@ class Account:
             t = str(a.get("_type") or "").upper()
             try:
                 if t == "PHOTO" and a.get("baseUrl"):
-                    data = await self._download(a["baseUrl"])
+                    data, why = await self._fetch_media(a["baseUrl"], "photo.jpg")
                     if data:
                         result.append(("photo", "photo.jpg", data))
+                    else:
+                        notes.append(f"🖼 фото — {why}")
                 elif t == "STICKER" and a.get("url"):
                     data = await self._download(a["url"])
                     if data:
                         result.append(("sticker", "sticker.webp", data))
                 elif t == "AUDIO" and a.get("url"):
-                    data = await self._download(a["url"])
+                    data, why = await self._fetch_media(a["url"], "audio.mp3")
                     if data:
                         result.append(("audio", "audio.mp3", data))
+                    else:
+                        notes.append(f"🎤 голосовое / аудио — {why}")
                 elif t == "FILE":
-                    data = await self._fetch_by_id(
-                        "file", src_chat_id, src_msg_id, a.get("fileId")
+                    filename = a.get("name") or "file"
+                    data, why = await self._fetch_by_id(
+                        "file", src_chat_id, src_msg_id, a.get("fileId"), filename
                     )
                     if data:
                         result.append(
-                            ("document", a.get("name") or "file", data)
+                            ("document", filename, data)
                         )
                     else:
-                        notes.append(f"📎 файл: {a.get('name') or 'без имени'}")
+                        notes.append(f"📎 файл «{filename}» — {why}")
                 elif t == "VIDEO":
-                    data = await self._fetch_by_id(
-                        "video", src_chat_id, src_msg_id, a.get("videoId")
+                    data, why = await self._fetch_by_id(
+                        "video", src_chat_id, src_msg_id, a.get("videoId"), "video.mp4"
                     )
                     if data:
                         result.append(("video", "video.mp4", data))
                     else:
-                        notes.append("🎬 видео")
+                        notes.append(f"🎬 видео — {why}")
                 elif t == "SHARE":
                     notes.append("🔗 ссылка / репост")
                 elif t:
@@ -1327,14 +1356,14 @@ class Account:
         return result, notes
 
     async def _fetch_by_id(
-        self, kind, chat_id, msg_id, attach_id
-    ) -> bytes | str | None:
+        self, kind, chat_id, msg_id, attach_id, filename: str
+    ) -> tuple[bytes | str | DownloadLink | None, str | None]:
         """Тянет файл/видео пересланного по его родному чату (если есть доступ).
 
         Крупное возвращается путём к временному файлу — как и в _fetch.
         """
         if not (chat_id and msg_id and attach_id):
-            return None
+            return None, "исходное вложение недоступно"
         try:
             if kind == "file":
                 info = await self.client.get_file_by_id(
@@ -1345,11 +1374,10 @@ class Account:
                     chat_id, msg_id, attach_id
                 )
             if info and info.url:
-                data, _ = await self._fetch(info.url)
-                return data
+                return await self._fetch_media(info.url, filename)
         except Exception:
             logger.debug("forward %s fetch failed", kind, exc_info=True)
-        return None
+        return None, "не удалось скачать"
 
     @property
     def upload_limit(self) -> int:
@@ -1361,7 +1389,23 @@ class Account:
         os.makedirs(path, exist_ok=True)
         return path
 
-    async def _fetch(self, url: str) -> tuple[bytes | str | None, str | None]:
+    async def _fetch_media(self, url: str, filename: str) -> tuple[bytes | str | DownloadLink | None, str | None]:
+        cache = self.manager.downloads
+        if cache is None or self.upload_limit >= DOWNLOAD_LIMIT:
+            return await self._fetch(url)
+        async with cache.download_lock:
+            data, why = await self._fetch(url, limit=DOWNLOAD_LIMIT)
+            if isinstance(data, str) and os.path.getsize(data) > self.upload_limit:
+                try:
+                    link = cache.publish(data, filename)
+                    if link is not None:
+                        return link, None
+                    return None, "временное хранилище заполнено"
+                finally:
+                    _remove_quietly(data)
+            return data, why
+
+    async def _fetch(self, url: str, *, limit: int | None = None) -> tuple[bytes | str | None, str | None]:
         """Качает вложение. Возвращает (данные, причина отказа).
 
         Данные — байты для небольших файлов или путь к временному файлу для
@@ -1372,11 +1416,14 @@ class Account:
         Причина нужна, чтобы вместо «пустого сообщения» показать пометку:
         иначе непонятно, почему вложение не доехало.
         """
-        limit = self.upload_limit
-        too_big = f"больше {human_size(limit)}, Telegram не примет"
+        too_big = (
+            f"больше {human_size(limit)} — лимита временной ссылки"
+            if limit else f"больше {human_size(self.upload_limit)}, Telegram не примет"
+        )
+        limit = limit or self.upload_limit
         async with self.http.get(url) as resp:
             if resp.status != 200:
-                logger.warning("Скачивание %s -> HTTP %s", url, resp.status)
+                logger.warning("[%s] скачивание вложения: HTTP %s", self.name, resp.status)
                 return None, "не удалось скачать"
 
             declared = resp.content_length
@@ -1401,7 +1448,7 @@ class Account:
                             self.name,
                         )
                         return None, too_big
-                    if sink is None and size > MEMORY_FILE_LIMIT:
+                    if sink is None and size > min(MEMORY_FILE_LIMIT, self.upload_limit):
                         # Файл оказался крупным — дальше пишем на диск.
                         fd, path = tempfile.mkstemp(
                             dir=self._tmp_dir(), prefix="max-", suffix=".part"
@@ -2325,6 +2372,10 @@ class Manager:
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self.downloads = (
+            DownloadCache(config.work_dir, config.download_public_url)
+            if config.download_public_url else None
+        )
         self.bot = Bot(config.telegram_token, session=self._make_session(config))
         # Авто-ретрай при flood-control Telegram (429).
         self.bot.session.middleware(_retry_after_middleware)
@@ -3527,6 +3578,11 @@ class Manager:
                 await self._check_connections()
             except Exception:
                 logger.debug("watchdog: проверка не удалась", exc_info=True)
+            if self.downloads:
+                try:
+                    self.downloads.prune()
+                except OSError:
+                    logger.exception("Не удалось очистить кеш временных ссылок")
 
     async def _check_connections(self) -> None:
         now = time.monotonic()
@@ -4370,6 +4426,8 @@ class Manager:
         self._secure_work_dir()
         self._clean_tmp_dir()
         await self._migrate_legacy()
+        if self.downloads:
+            await self.downloads.start()
 
         for acc in await self.registry.list_all():
             await self._start_account(acc["id"])
@@ -4404,6 +4462,8 @@ class Manager:
                     pass
             await self.registry.close()
             await self.bot.session.close()
+            if self.downloads:
+                await self.downloads.runner.cleanup()
 
 
 async def main() -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -44,6 +45,7 @@ class Config:
     legacy_session: str
     legacy_mapping_db: str
     legacy_proxy: str | None
+    download_public_url: str | None = None
 
     @classmethod
     def load(cls) -> Config:
@@ -84,6 +86,13 @@ class Config:
             local_api=api_url is not None,
             override_mb=_int("MAX_FILE_MB", 0),
         )
+        download_url = os.getenv("DOWNLOAD_PUBLIC_URL", "").strip().rstrip("/")
+        if download_url:
+            parsed = urlsplit(download_url)
+            if parsed.scheme != "https" or not parsed.hostname or (
+                parsed.username or parsed.password or parsed.query or parsed.fragment
+            ):
+                raise RuntimeError("DOWNLOAD_PUBLIC_URL должен быть публичным HTTPS-адресом")
 
         return cls(
             telegram_token=token,
@@ -102,6 +111,7 @@ class Config:
             telegram_api_url=api_url,
             upload_limit=upload_limit,
             download_limit=download_limit,
+            download_public_url=download_url or None,
             legacy_owner_id=int(owner_raw) if owner_raw else None,
             legacy_phone=(os.getenv("MAX_PHONE", "").strip() or None),
             legacy_group_id=int(group_raw) if group_raw else None,
