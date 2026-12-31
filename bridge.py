@@ -60,6 +60,7 @@ from pymax.types.domain import (
     ContactAttachment,
     ControlAttachment,
     FileAttachment,
+    InlineKeyboardAttachment,
     PhotoAttachment,
     ShareAttachment,
     StickerAttachment,
@@ -1037,7 +1038,7 @@ class Account:
                     notes.append("📞 звонок")
                 elif isinstance(attach, ControlAttachment):
                     notes.append(await self._describe_control(attach))
-                elif isinstance(getattr(attach, "keyboard", None), dict):
+                elif isinstance(attach, InlineKeyboardAttachment):
                     pass  # клавиатуру рисуем кнопками, а не текстом
                 else:
                     t = getattr(attach, "type", None)
@@ -1099,11 +1100,12 @@ class Account:
         kbd = None
         kb_attach = None
         for attach in message.attaches:
-            candidate = getattr(attach, "keyboard", None)
-            if isinstance(candidate, dict):
-                kbd = candidate
-                kb_attach = attach
-                break
+            if not isinstance(attach, InlineKeyboardAttachment):
+                continue
+            candidate = attach.keyboard
+            kbd = candidate if isinstance(candidate, dict) else candidate.model_dump()
+            kb_attach = attach
+            break
         if not kbd:
             return None
 
@@ -1122,10 +1124,13 @@ class Account:
                 self.name, message.id, list(extra.keys()), str(extra)[:800],
             )
 
-        # Токен нажатия сервер выдаёт вместе с клавиатурой; он не в модели
-        # PyMax, поэтому лежит в extra-полях вложения.
+        # PyMax 2.4 хранил callbackId в extra-полях, в 2.5 это поле модели.
         kb_extra = getattr(kb_attach, "model_extra", None) or {}
-        cb_token = kb_extra.get("callbackId") or kb_extra.get("callback_id")
+        cb_token = (
+            getattr(kb_attach, "callback_id", None)
+            or kb_extra.get("callbackId")
+            or kb_extra.get("callback_id")
+        )
 
         rows: list[list[InlineKeyboardButton]] = []
         for parsed_row in parse_max_keyboard(kbd):
